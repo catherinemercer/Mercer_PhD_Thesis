@@ -1,0 +1,119 @@
+// =====================================================================
+// Landsat NDVImax trend, vegetated-area trend & greening probability
+// =====================================================================
+// Annual NDVImax (0.75 quantile) and annual mean NDVI stacks
+// Taiwan shrub/herbaceous polygons | 2000-2025 | 1 May - 31 Aug
+// Exports: Taiwan_alpine_annual_NDVImax_stack, Taiwan_alpine_annual_NDVImean_stack
+// =====================================================================
+
+// ------------------- STUDY AREA: shrub/herbaceous polygons -----------
+var shrub   = ee.FeatureCollection('projects/ee-mercercatherine12/assets/Shrub_and_herbaceous_mask');
+var aoi     = shrub.geometry().bounds();
+var tdxMask = ee.Image().byte().paint(shrub, 1).selfMask();
+
+Map.centerObject(shrub, 8);
+Map.addLayer(shrub, {color: 'green'}, 'Shrub/herbaceous');
+
+// ------------------- PARAMETERS --------------------------------------
+var START_YEAR = 2000;
+var END_YEAR   = 2025;
+var SEASON_START_MD = [5, 1];      // 1 May
+var SEASON_END_MD   = [9, 1];      // exclusive end => includes 31 Aug
+var MAX_SCENE_CLOUD = 80;          // % scene cloud cover
+var MIN_SUN_ELEV    = 30;          // solar zenith < 60 deg  <=> elevation > 30
+var QUANTILE        = 75;          // 0.75 quantile
+var HARMONIZE_OLI   = true;        // Roy et al. (2016) OLI -> ETM+ adjustment
+var SCALE           = 30;
+
+// ------------------- LANDSAT PROCESSING ------------------------------
+// QA_PIXEL bits: 1 dilated cloud, 2 cirrus, 3 cloud, 4 shadow, 5 snow, 7 water
+var QA_BAD_BITS = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 7);
+
+function prep(red, nir, isOLI) {
+  return function (img) {
+    var qa = img.select('QA_PIXEL');
+    var clear = qa.bitwiseAnd(QA_BAD_BITS).eq(0)
+                  .and(img.select('QA_RADSAT').eq(0));        // saturation
+    var r = img.select(red).multiply(0.0000275).add(-0.2);
+    var n = img.select(nir).multiply(0.0000275).add(-0.2);
+    if (isOLI && HARMONIZE_OLI) {
+      r = r.multiply(0.9047).add(0.0061);
+      n = n.multiply(0.8462).add(0.0412);
+    }
+    var ndvi = n.subtract(r).divide(n.add(r)).rename('NDVI');
+    return ndvi.updateMask(clear)
+               .copyProperties(img, ['system:time_start']);
+  };
+}
+
+function landsat(start, end) {
+  function load(id, red, nir, isOLI) {
+    return ee.ImageCollection(id)
+      .filterBounds(aoi)
+      .filterDate(start, end)
+      .filter(ee.Filter.lt('CLOUD_COVER', MAX_SCENE_CLOUD))
+      .filter(ee.Filter.gt('SUN_ELEVATION', MIN_SUN_ELEV))
+      .map(prep(red, nir, isOLI));
+  }
+  return load('LANDSAT/LT05/C02/T1_L2', 'SR_B3', 'SR_B4', false)
+    .merge(load('LANDSAT/LE07/C02/T1_L2', 'SR_B3', 'SR_B4', false))
+    .merge(load('LANDSAT/LC08/C02/T1_L2', 'SR_B4', 'SR_B5', true))
+    .merge(load('LANDSAT/LC09/C02/T1_L2', 'SR_B4', 'SR_B5', true));
+}
+
+// ------------------- ANNUAL COMPOSITES -------------------------------
+function annual(year) {
+  year = ee.Number(year);
+  var start = ee.Date.fromYMD(year, SEASON_START_MD[0], SEASON_START_MD[1]);
+  var end   = ee.Date.fromYMD(year, SEASON_END_MD[0],   SEASON_END_MD[1]);
+  // Fully masked dummy image so years with no scenes still return bands
+  var dummy = ee.Image.constant(0).toFloat().rename('NDVI').updateMask(ee.Image.constant(0));
+  var col   = landsat(start, end).merge(ee.ImageCollection([dummy]));
+
+  var ndvimax  = col.reduce(ee.Reducer.percentile([QUANTILE]))
+                    .rename('NDVImax').updateMask(tdxMask);
+  var ndviMean = col.mean().rename('NDVImean').updateMask(tdxMask);
+
+  return ndvimax.addBands(ndviMean)
+    .set('year', year)
+    .set('system:time_start', start.millis());
+}
+
+var years = ee.List.sequence(START_YEAR, END_YEAR);
+var annualCol = ee.ImageCollection(years.map(annual));
+
+// ------------------- STACKS: one band per year -----------------------
+var ndviMaxStack = annualCol.select('NDVImax').toBands()
+  .rename(years.map(function (y) { return ee.String('NDVImax_').cat(ee.Number(y).format('%d')); }))
+  .clip(shrub);
+
+var ndviMeanStack = annualCol.select('NDVImean').toBands()
+  .rename(years.map(function (y) { return ee.String('NDVImean_').cat(ee.Number(y).format('%d')); }))
+  .clip(shrub);
+
+// Quick look (hidden by default; tick in the Layers menu)
+var ndviVis = {min: 0, max: 0.9,
+  palette: ['ffffff', 'ce7e45', 'fcd163', '99b718', '66a000', '207401', '056201', '004c00']};
+Map.addLayer(ndviMaxStack.select('NDVImax_' + START_YEAR), ndviVis, 'NDVImax ' + START_YEAR, false);
+Map.addLayer(ndviMaxStack.select('NDVImax_' + END_YEAR),   ndviVis, 'NDVImax ' + END_YEAR, false);
+Map.addLayer(ndviMeanStack.select('NDVImean_' + START_YEAR), ndviVis, 'NDVImean ' + START_YEAR, false);
+Map.addLayer(ndviMeanStack.select('NDVImean_' + END_YEAR),   ndviVis, 'NDVImean ' + END_YEAR, false);
+
+// ------------------- EXPORTS -----------------------------------------
+Export.image.toDrive({
+  image: ndviMaxStack.toFloat(),
+  description: 'Taiwan_alpine_annual_NDVImax_stack',
+  region: aoi,
+  scale: SCALE,
+  crs: 'EPSG:4326',
+  maxPixels: 1e10
+});
+
+Export.image.toDrive({
+  image: ndviMeanStack.toFloat(),
+  description: 'Taiwan_alpine_annual_NDVImean_stack',
+  region: aoi,
+  scale: SCALE,
+  crs: 'EPSG:4326',
+  maxPixels: 1e10
+});
