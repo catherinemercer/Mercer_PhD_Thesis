@@ -1,0 +1,907 @@
+
+
+# =====================================================================
+# Sen's slope + Mann-Kendall on annual NDVImax / NDVImean stacks (GEE exports)
+# Inputs : Taiwan_alpine_annual_NDVImax_stack.tif   (bands NDVImax_2000..2025)
+#          Taiwan_alpine_annual_NDVImean_stack.tif  (bands NDVImean_2000..2025)
+# Outputs: pixel trend GeoTIFFs + whole-area table + greening proportions
+# =====================================================================
+library(terra)
+library(trend)      # sens.slope(), mk.test()
+install.packages("Kendall")
+library(Kendall)
+#add significant difference between 2000-2010 2015-2025
+#Stick with the mean as Dan suggested
+
+# ---- settings -------------------------------------------------------
+# setwd("path/to/your/drive/folder")      # <- change
+years      <- 2000:2025
+veg_thresh <- 0.1                       # NDVImax >= 0.1 = vegetated
+min_years  <- 15                        # min valid years for a trend
+alpha      <- 0.05
+n_cores    <- 4
+
+# ---- read stacks ----------------------------------------------------
+ndvimax  <- rast("/Volumes/Mercer_PhD_2/PhD_Data/Chapter2/Revised_chpt3_alpine/031126/Taiwan_alpine_annual_NDVImax_stack.tif")
+
+ndvimean <- rast("/Volumes/Mercer_PhD_2/PhD_Data/Chapter2/Revised_chpt3_alpine/031126/Taiwan_alpine_annual_NDVImean_stack.tif")
+names(ndvimax)  <- years
+names(ndvimean) <- years
+stopifnot(nlyr(ndvimax) == length(years), nlyr(ndvimean) == length(years))
+
+# Vegetated pixels only for NDVImax (as in the paper); same mask for the mean
+ndvimax_veg  <- ifel(ndvimax >= veg_thresh, ndvimax, NA)
+ndvimean_veg <- mask(ndvimean, ndvimax_veg)
+
+# ---- pixel-wise trend function --------------------------------------
+
+trend_fun <- function(y) {
+  
+  ok <- !is.na(y)
+  
+  if (sum(ok) < 15) return(c(NA, NA, NA, NA))
+  
+  x <- 2000:2025
+  x <- x[ok]
+  y <- y[ok]
+  
+  if (length(unique(y)) < 3) return(c(NA, NA, NA, NA))
+  
+  # Sen's slope using actual calendar years
+  slopes <- unlist(lapply(seq_along(y)[-length(y)], function(i) {
+    (y[(i + 1):length(y)] - y[i]) /
+      (x[(i + 1):length(x)] - x[i])
+  }))
+  
+  sl <- median(slopes, na.rm = TRUE)
+  
+  # Mann-Kendall test
+  mk <- Kendall::MannKendall(y)
+  
+  tau <- as.numeric(mk$tau)
+  p   <- as.numeric(mk$sl)
+  
+  c(sl, tau, p, sum(ok))
+}
+
+# ---- pixel-level trend calculation ----------------------------------
+
+pixel_trend <- function(r, label) {
+  
+  out <- terra::app(
+    r,
+    trend_fun,
+    cores = 1
+  )
+  
+  names(out) <- c("slope", "tau", "p", "nYears")
+  
+  out$sigGreening <- ifel(out$slope > 0 & out$p < 0.05, 1, 0)
+  
+  out$sigBrowning <- ifel(out$slope < 0 & out$p < 0.05, 1, 0)
+  
+  out$greening <- ifel(out$slope > 0, 1, 0)
+  
+  writeRaster(
+    out,
+    sprintf("Taiwan_%s_trend_R.tif", label),
+    overwrite = TRUE
+  )
+  
+  return(out)
+}
+
+# ---- run ------------------------------------------------------------
+
+
+trend_max  <- pixel_trend(ndvimax_veg,  "NDVImax")
+plot(trend_max)
+trend_mean <- pixel_trend(ndvimean_veg, "NDVImean")
+plot(trend_mean)
+
+# ---- proportion of pixels greening ---------------------------------
+prop <- function(tr, label) {
+  valid <- !is.na(tr$slope)
+  n <- global(valid, "sum", na.rm = TRUE)[1, 1]
+  data.frame(
+    variable          = label,
+    n_pixels          = n,
+    prop_greening     = global(tr$greening,    "sum", na.rm = TRUE)[1, 1] / n,
+    prop_sig_greening = global(tr$sigGreening, "sum", na.rm = TRUE)[1, 1] / n,
+    prop_sig_browning = global(tr$sigBrowning, "sum", na.rm = TRUE)[1, 1] / n
+  )
+}
+props <- rbind(prop(trend_max, "NDVImax"), prop(trend_mean, "NDVImean"))
+print(props)
+write.csv(props, "/Volumes/Mercer_PhD_2/PhD_Data/Chapter2/Revised_chpt3_alpine/031126/Taiwan_pixel_proportions_R.csv", row.names = FALSE)
+
+# ---- whole-area trends on area-mean series --------------------------
+area_series <- data.frame(
+  year         = years,
+  meanNDVImax  = as.numeric(global(ndvimax_veg,  "mean", na.rm = TRUE)[, 1]),
+  meanNDVImean = as.numeric(global(ndvimean_veg, "mean", na.rm = TRUE)[, 1]),
+  vegFraction  = as.numeric(global(ifel(is.na(ndvimax), NA, ndvimax >= veg_thresh),
+                                   "mean", na.rm = TRUE)[, 1])
+)
+
+area_trend <- function(v) {
+  y <- area_series[[v]]
+  data.frame(variable = v, n = sum(!is.na(y)),
+             sen_slope_per_yr = as.numeric(sens.slope(y[!is.na(y)])$estimates),
+             mk_tau = as.numeric(mk.test(y[!is.na(y)])$estimates["tau"]),
+             mk_p   = mk.test(y[!is.na(y)])$p.value)
+}
+area_res <- do.call(rbind, lapply(c("meanNDVImax", "meanNDVImean", "vegFraction"), area_trend))
+print(area_res)
+write.csv(area_series, "/Volumes/Mercer_PhD_2/PhD_Data/Chapter2/Revised_chpt3_alpine/031126/Taiwan_area_mean_series_R.csv", row.names = FALSE)
+write.csv(area_res,    "/Volumes/Mercer_PhD_2/PhD_Data/Chapter2/Revised_chpt3_alpine/031126/Taiwan_area_trends_R.csv",      row.names = FALSE)
+
+
+
+
+
+  
+  # =====================================================================
+# PLOTTING: Taiwan alpine vegetation greening analysis
+# Period: 2000-2025
+# Outputs: Five publication-ready figures
+# =====================================================================
+
+library(terra)
+library(ggplot2)
+library(patchwork)
+library(tidyr)
+library(dplyr)
+library(scales)
+
+# ---- output directory -----------------------------------------------
+
+out_dir <- "/Volumes/Mercer_PhD_2/PhD_Data/Chapter2/Revised_chpt3_alpine/031126/Plots"
+
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+# =====================================================================
+# FIGURE 1: SPATIAL DISTRIBUTION OF SEN'S SLOPE
+# =====================================================================
+
+slope_max <- as.data.frame(
+  trend_max[["slope"]], xy = TRUE, na.rm = TRUE
+)
+
+slope_mean <- as.data.frame(
+  trend_mean[["slope"]], xy = TRUE, na.rm = TRUE
+)
+
+names(slope_max)[3] <- "slope"
+names(slope_mean)[3] <- "slope"
+
+# Calculate approximate pixel dimensions from raster resolution
+pixel_width <- res(trend_max)[1]
+pixel_height <- res(trend_max)[2]
+
+p1 <- ggplot(slope_max, aes(x, y, fill = slope)) +
+  geom_tile(
+    width = pixel_width,
+    height = pixel_height
+  ) +
+  scale_fill_gradient2(
+    low = "#b2182b",
+    mid = "white",
+    high = "#2166ac",
+    midpoint = 0,
+    name = "Sen's slope"
+  ) +
+  coord_equal() +
+  labs(
+    title = "A. NDVIp75",
+    x = "Longitude",
+    y = "Latitude"
+  ) +
+  theme_classic()
+
+p2 <- ggplot(slope_mean, aes(x, y, fill = slope)) +
+  geom_tile(
+    width = pixel_width,
+    height = pixel_height
+  ) +
+  scale_fill_gradient2(
+    low = "#b2182b",
+    mid = "white",
+    high = "#2166ac",
+    midpoint = 0,
+    name = "Sen's slope"
+  ) +
+  coord_equal() +
+  labs(
+    title = "B. NDVImean",
+    x = "Longitude",
+    y = "Latitude"
+  ) +
+  theme_classic()
+
+fig1 <- p1 + p2
+
+print(fig1)
+
+ggsave(
+  file.path(out_dir, "Figure1_Sens_slope_maps.png"),
+  fig1,
+  width = 12,
+  height = 6,
+  dpi = 300
+)
+
+
+
+# =====================================================================
+# FIGURE 2: SIGNIFICANT GREENING AND BROWNING
+# =====================================================================
+
+make_sig_map <- function(tr, metric) {
+  
+  sig <- ifel(
+    tr$sigGreening == 1, 1,
+    ifel(tr$sigBrowning == 1, -1, 0)
+  )
+  
+  df <- as.data.frame(sig, xy = TRUE, na.rm = TRUE)
+  names(df)[3] <- "trend"
+  
+  ggplot(df, aes(x, y, fill = factor(trend))) +
+    geom_raster() +
+    scale_fill_manual(
+      values = c(
+        "-1" = "#b2182b",
+        "0" = "grey90",
+        "1" = "#2166ac"
+      ),
+      breaks = c("-1", "0", "1"),
+      labels = c(
+        "-1" = "Significant browning",
+        "0" = "Not significant",
+        "1" = "Significant greening"
+      ),
+      name = NULL
+    ) +
+    coord_equal() +
+    labs(
+      title = metric,
+      x = "Longitude",
+      y = "Latitude"
+    ) +
+    theme_classic() +
+    theme(legend.position = "bottom")
+}
+
+p3 <- make_sig_map(trend_max, "A. NDVIp75")
+p4 <- make_sig_map(trend_mean, "B. NDVImean")
+
+fig2 <- p3 + p4
+
+ggsave(
+  file.path(out_dir, "Figure2_Significant_trends.png"),
+  fig2, width = 12, height = 6, dpi = 300
+)
+
+
+
+
+library(terra)
+library(leaflet)
+library(leafsync)
+library(htmltools)
+
+make_sig_map_leaflet <- function(tr, metric) {
+  
+  sig <- ifel(
+    tr$sigGreening == 1, 1,
+    ifel(tr$sigBrowning == 1, -1, 0)
+  )
+  
+  cols   <- c("#b2182b", "grey90", "#2166ac")
+  labels <- c("Significant browning", "Not significant", "Significant greening")
+  
+  pal <- colorFactor(cols, domain = c(-1, 0, 1), na.color = "transparent")
+  
+  leaflet() |>
+    addProviderTiles("CartoDB.Positron", group = "Light") |>
+    addProviderTiles("Esri.WorldImagery", group = "Satellite") |>
+    addRasterImage(
+      sig,
+      colors   = pal,
+      opacity  = 0.8,
+      project  = TRUE,
+      method   = "ngb",                 # nearest neighbour: keeps categories intact
+      maxBytes = 64 * 1024 * 1024       # stops leaflet downsampling large rasters
+    ) |>
+    addLegend(
+      position = "bottomright",
+      colors   = cols,
+      labels   = labels,
+      title    = metric,
+      opacity  = 1
+    ) |>
+    addScaleBar(position = "bottomleft") |>
+    addLayersControl(
+      baseGroups = c("Light", "Satellite"),
+      options = layersControlOptions(collapsed = FALSE)
+    )
+}
+
+m3 <- make_sig_map_leaflet(trend_max,  "A. NDVIp75")
+m4 <- make_sig_map_leaflet(trend_mean, "B. NDVImean")
+
+# Side-by-side, zoom/pan synced between the two maps
+fig2_interactive <- sync(m3, m4)
+fig2_interactive   # view in RStudio Viewer / browser
+
+# Save as a standalone HTML file
+save_html(fig2_interactive, file.path(out_dir, "Figure2_Significant_trends.html"))
+
+
+# =====================================================================
+# FIGURE 3: ANNUAL MEAN NDVI TIME SERIES
+# =====================================================================
+
+ndvi_long <- area_series %>%
+  select(year, meanNDVImax, meanNDVImean) %>%
+  pivot_longer(
+    cols = -year,
+    names_to = "metric",
+    values_to = "NDVI"
+  ) %>%
+  mutate(
+    metric = recode(
+      metric,
+      meanNDVImax = "NDVIp75",
+      meanNDVImean = "NDVImean"
+    )
+  )
+
+fig3 <- ggplot(
+  ndvi_long,
+  aes(x = year, y = NDVI, colour = metric)
+) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 1.5) +
+  geom_smooth(
+    method = "loess",
+    se = TRUE,
+    linewidth = 0.7
+  ) +
+  scale_colour_manual(
+    values = c(
+      "NDVIp75" = "#2166ac",
+      "NDVImean" = "#b2182b"
+    )
+  ) +
+  labs(
+    title = "Annual vegetation greenness (2000-2025)",
+    x = "Year",
+    y = "Mean NDVI",
+    colour = NULL
+  ) +
+  theme_classic() +
+  theme(legend.position = "bottom")
+
+ggsave(
+  file.path(out_dir, "Figure3_Annual_NDVI.png"),
+  fig3, width = 9, height = 6, dpi = 300
+)
+
+# =====================================================================
+# FIGURE 4: ANNUAL VEGETATED FRACTION
+# =====================================================================
+
+fig4 <- ggplot(
+  area_series,
+  aes(x = year, y = vegFraction)
+) +
+  geom_line(linewidth = 0.9, colour = "#238b45") +
+  geom_point(size = 2, colour = "#238b45") +
+  geom_smooth(
+    method = "loess",
+    se = TRUE,
+    colour = "black",
+    linetype = "dashed"
+  ) +
+  scale_y_continuous(
+    labels = percent_format(),
+    limits = c(0, 1)
+  ) +
+  labs(
+    title = "Annual vegetated fraction (2000-2025)",
+    x = "Year",
+    y = "Proportion of valid study-area pixels vegetated"
+  ) +
+  theme_classic()
+
+ggsave(
+  file.path(out_dir, "Figure4_Vegetated_fraction.png"),
+  fig4, width = 9, height = 6, dpi = 300
+)
+
+# =====================================================================
+# FIGURE 5: PROPORTION OF PIXELS GREENING AND BROWNING
+# =====================================================================
+
+props_long <- props %>%
+  select(
+    variable,
+    prop_greening,
+    prop_sig_greening,
+    prop_sig_browning
+  ) %>%
+  pivot_longer(
+    cols = -variable,
+    names_to = "trend",
+    values_to = "proportion"
+  ) %>%
+  mutate(
+    variable = recode(
+      variable,
+      NDVImax = "NDVIp75"
+    ),
+    trend = recode(
+      trend,
+      prop_greening = "All greening",
+      prop_sig_greening = "Significant greening",
+      prop_sig_browning = "Significant browning"
+    )
+  )
+
+fig5 <- ggplot(
+  props_long,
+  aes(x = variable, y = proportion, fill = trend)
+) +
+  geom_col(position = position_dodge(width = 0.8)) +
+  scale_y_continuous(
+    labels = percent_format(),
+    limits = c(0, 1)
+  ) +
+  scale_fill_manual(
+    values = c(
+      "All greening" = "grey65",
+      "Significant greening" = "#2166ac",
+      "Significant browning" = "#b2182b"
+    )
+  ) +
+  labs(
+    title = "Spatial extent of greening and browning",
+    x = NULL,
+    y = "Proportion of pixels",
+    fill = NULL
+  ) +
+  theme_classic() +
+  theme(legend.position = "bottom")
+
+ggsave(
+  file.path(out_dir, "Figure5_Greening_proportions.png"),
+  fig5, width = 9, height = 6, dpi = 300
+)
+
+# =====================================================================
+# DISPLAY ALL FIGURES
+# =====================================================================
+
+print(fig1)
+print(fig2)
+print(fig3)
+print(fig4)
+print(fig5)
+
+# =====================================================================
+# END
+# =====================================================================
+
+
+
+# ---- optional robustness checks ------------------------------------
+# autocorrelation-corrected MK for the area series:
+#   modifiedmk::mmkh(area_series$meanNDVImax)
+# OLS comparison:
+#   summary(lm
+# ---- optional robustness checks ------------------------------------
+# autocorrelation-corrected MK for the area series:
+#   modifiedmk::mmkh(area_series$meanNDVImax)
+# OLS comparison:
+#   summary(lm(meanNDVImax ~ year, data = area_series))
+
+
+
+# =====================================================================
+# NDVImean trend over time: mean line + across-pixel +/-1 SD ribbon
+# + dashed Sen's slope line.  Run AFTER Taiwan_NDVImean_only.R
+# (needs: ndvimean_veg, years, area_series, out_dir)
+# =====================================================================
+library(terra)
+library(ggplot2)
+library(dplyr)
+library(trend)
+
+scale_fac  <- 1             # normal NDVI scale (use 1000 for NDVI x1000)
+col_line   <- "darkgreen"
+col_ribbon <- "#a8d5a2"     # light green
+panel_tag  <- "B"           # set to NULL to drop the panel letter
+
+# ---- per-year mean and pixel spread ---------------------------------
+vals <- terra::values(ndvimean_veg)          # pixels x years
+yr_df <- data.frame(
+  year = years,
+  mean = colMeans(vals, na.rm = TRUE) * scale_fac,
+  sd   = apply(vals, 2, sd, na.rm = TRUE) * scale_fac     # across-pixel SD
+)
+yr_df$lo <- yr_df$mean - yr_df$sd
+yr_df$hi <- yr_df$mean + yr_df$sd
+
+# ---- Sen's slope + Mann-Kendall on the plotted mean series ----------
+y   <- yr_df$mean
+sen <- sens.slope(y)
+mk  <- mk.test(y)
+b   <- as.numeric(sen$estimates)                 # slope per year (x1000 units)
+a   <- median(y - b * yr_df$year)                # Sen's intercept
+yr_df$trend <- a + b * yr_df$year
+
+lab <- sprintf("Sen's slope = %.4f per yr\nMann-Kendall p = %.3f", b, mk$p.value)
+
+# ---- plot -----------------------------------------------------------
+fig_trend <- ggplot(yr_df, aes(x = year)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), fill = col_ribbon, alpha = 0.6) +
+  geom_line(aes(y = mean), colour = col_line, linewidth = 1) +
+  geom_line(aes(y = trend), colour = "black", linetype = "dashed", linewidth = 0.7) +
+  annotate("text", x = max(years), y = max(yr_df$hi), label = lab,
+           hjust = 1, vjust = 1, size = 5) +
+  scale_x_continuous(breaks = seq(min(years), max(years), by = 2),
+                     expand = expansion(mult = c(0.02, 0.05))) +
+  labs(x = "Year",
+       y = "Mean greenness\n(NDVImean)",
+       tag = panel_tag) +
+  theme_classic(base_size = 20) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        plot.tag = element_text(size = 28))
+
+print(fig_trend)
+
+ggsave(file.path(out_dir, "Fig_NDVImean_trend_over_time.png"),
+       fig_trend, width = 7, height = 7, dpi = 300)
+
+write.csv(yr_df, file.path(out_dir, "NDVImean_trend_plot_data.csv"), row.names = FALSE)
+
+
+# =====================================================================
+# Proportion of pixels in each Sen's slope / Mann-Kendall class (NDVImean)
+# Run AFTER Taiwan_NDVImean_only.R (needs: trend_mean, alpha, out_dir)
+# =====================================================================
+library(terra)
+library(ggplot2)
+library(scales)
+# =====================================================================
+# 100% stacked bar chart of NDVImean trend classes, with dashed brackets
+# beside the bar giving total greening and total browning
+# Run AFTER Taiwan_NDVImean_only.R (needs: trend_mean, alpha, out_dir)
+# =====================================================================
+library(terra)
+library(ggplot2)
+library(scales)
+
+s <- trend_mean$slope; p <- trend_mean$p
+n <- global(!is.na(s), "sum")[1, 1]
+cnt <- function(expr) global(expr, "sum", na.rm = TRUE)[1, 1] / n
+
+sig_g    <- cnt(s > 0 & p < alpha)
+nonsig_g <- cnt(s > 0 & p >= alpha)
+none     <- cnt(s == 0)
+nonsig_b <- cnt(s < 0 & p >= alpha)
+sig_b    <- cnt(s < 0 & p < alpha)
+
+tot_g <- sig_g + nonsig_g
+tot_b <- sig_b + nonsig_b
+cat("Pixels with slope = 0:", global(s == 0, "sum", na.rm = TRUE)[1, 1], "\n")
+cat("Total greening:", tot_g, " Total browning:", tot_b, "\n")
+
+cls <- data.frame(
+  variable = "NDVImean",
+  class    = c("Significant browning", "Non-significant browning", "No change (slope = 0)",
+               "Non-significant greening", "Significant greening"),
+  prop     = c(sig_b, nonsig_b, none, nonsig_g, sig_g)
+)
+
+# Drop any class with no pixels (e.g. "no change") so it is absent from bar and legend
+cls <- cls[cls$prop > 0, ]
+# Level order = stacking order, top -> bottom (browning on top, greening at the bottom)
+cls$class <- factor(cls$class, levels = c(
+  "Significant browning", "Non-significant browning", "No change (slope = 0)",
+  "Non-significant greening", "Significant greening"))
+
+class_cols <- c("Significant browning"     = "#b2182b",
+                "Non-significant browning" = "#f4a582",
+                "No change (slope = 0)"    = "grey70",
+                "Non-significant greening" = "#92c5de",
+                "Significant greening"     = "#2166ac")
+
+# ---- dashed brackets beside the bar ---------------------------------
+# Stack is drawn with browning at the top, greening at the bottom
+bar_w   <- 0.5
+x_edge  <- 1 + bar_w / 2          # right edge of the bar
+x_line  <- x_edge + 0.08          # position of the dashed line
+x_tick  <- x_edge + 0.03
+x_text  <- x_line + 0.06
+
+br <- data.frame(
+  label = c(sprintf("Total browning\n%s", percent(tot_b, accuracy = 0.1)),
+            sprintf("Total greening\n%s", percent(tot_g, accuracy = 0.1))),
+  ymin  = c(1 - tot_b, 0),
+  ymax  = c(1, tot_g)
+)
+br <- br[c(tot_b, tot_g) > 0, ]
+br$ymid <- (br$ymin + br$ymax) / 2
+
+fig_stack <- ggplot(cls, aes(x = variable, y = prop)) +
+  geom_col(aes(fill = class), position = position_stack(), width = bar_w) +
+  geom_text(aes(label = ifelse(prop >= 0.02, percent(prop, accuracy = 0.1), ""), group = class),
+            position = position_stack(vjust = 0.5), size = 5) +
+  # dashed vertical line spanning the two sub-categories
+  geom_segment(data = br, aes(x = x_line, xend = x_line, y = ymin, yend = ymax),
+               linetype = "dashed", colour = "black", linewidth = 0.6, inherit.aes = FALSE) +
+  # small ticks joining the line to the bar edge
+  geom_segment(data = br, aes(x = x_tick, xend = x_line, y = ymin, yend = ymin),
+               colour = "black", linewidth = 0.6, inherit.aes = FALSE) +
+  geom_segment(data = br, aes(x = x_tick, xend = x_line, y = ymax, yend = ymax),
+               colour = "black", linewidth = 0.6, inherit.aes = FALSE) +
+  geom_text(data = br, aes(x = x_text, y = ymid, label = label),
+            hjust = 0, size = 5, inherit.aes = FALSE) +
+  scale_fill_manual(values = class_cols, name = "Trend class", drop = TRUE) +
+  scale_x_discrete(expand = expansion(add = c(0.5, 1.1))) +
+  scale_y_continuous(labels = function(x) x * 100, breaks = seq(0, 1, 0.1),
+                     expand = expansion(mult = c(0, 0.02))) +
+  labs(x = NULL, y = "Percent of pixels",
+       title = "NDVImean trend classes\n(2000-2025)") +
+  theme_classic(base_size = 16) +
+  theme(legend.position = "right",
+        legend.justification = c(0, 1),           # legend in the top-right corner
+        legend.title = element_text(face = "bold"),
+        plot.title = element_text(face = "bold", size = 14, hjust = 0.5))
+
+print(fig_stack)
+ggsave(file.path(out_dir, "Fig_NDVImean_trend_classes_stacked.png"),
+       fig_stack, width = 6.5, height = 8, dpi = 300)
+
+
+
+
+
+
+
+
+# =====================================================================
+# Smoothed GAMs: environmental predictors vs MEAN NDVI
+# Run AFTER Taiwan_NDVImean_only.R
+# (needs from that script: ndvimean_veg, trend_mean, min_years, years, out_dir)
+# =====================================================================
+library(terra)
+library(mgcv)
+library(dplyr)
+library(ggplot2)
+
+# ---- settings -------------------------------------------------------
+f_elev   <- "/Users/catherinemercer/Downloads/elevation.tif"
+f_slope  <- "/Users/catherinemercer/Downloads/slope.tif"
+f_aspect <- "/Users/catherinemercer/Downloads/aspect.tif"
+f_twi    <- "/Volumes/Mercer_PhD_2/PhD_Data/Chapter2/Resubmission/Dieback/TWI_renameNA_inR_181125.tif"
+f_curv   <- "/Volumes/Mercer_PhD_2/PhD_Data/Chapter1/Resubmission/Topographic/Curvature/MeanCurvature_twnclip_280925.tif"
+
+response_type <- "mean"   # "mean" = per-pixel mean NDVImean 2000-2025
+# "slope" = per-pixel Sen's slope (trend_mean$slope)
+n_sample   <- 20000       # random pixels used to fit the GAM
+slope_min  <- 3           # drop flat ground (degrees), as in your original script
+use_coords <- FALSE       # TRUE adds s(Y) and s(X) as location terms
+k_smooth   <- 8           # basis dimension for each smooth
+
+predictor_labels <- c(
+  Y             = "Latitude (\u00B0N)",
+  X             = "Longitude (\u00B0E)",
+  Elevation     = "Elevation (m)",
+  Slope         = "Slope (\u00B0)",
+  eastness      = "Eastness",
+  northness     = "Northness",
+  TopWaterIndex = "Topographic wetness index",
+  Curvature     = "Mean curvature (m\u207B\u00B9)"
+)
+predictors <- c("Elevation", "Slope", "eastness", "northness", "TopWaterIndex", "Curvature")
+if (use_coords) predictors <- c("Y", "X", predictors)
+
+# ---- 1. response raster ---------------------------------------------
+if (response_type == "mean") {
+  n_ok   <- sum(!is.na(ndvimean_veg))
+  resp_r <- ifel(n_ok >= min_years, mean(ndvimean_veg, na.rm = TRUE), NA)
+  resp_lab <- "Mean NDVI (2000-2025)"
+} else {
+  resp_r   <- trend_mean$slope
+  resp_lab <- "Sen's slope (NDVI per yr)"
+}
+names(resp_r) <- "resp"
+
+# ---- 2. predictor rasters -------------------------------------------
+elev_rst   <- rast(f_elev)
+slope_rst  <- rast(f_slope)
+aspect_rst <- rast(f_aspect)
+twi_rst    <- rast(f_twi)
+curv_rst   <- rast(f_curv)
+
+aspect_rst[aspect_rst < 0] <- NA                    # flat-ground flag values
+eastness_rst  <- sin(aspect_rst * pi / 180)         # +1 = east-facing
+northness_rst <- cos(aspect_rst * pi / 180)         # +1 = north-facing
+
+# ---- 3. random sample of pixels + extract predictors ----------------
+set.seed(123)
+pts <- spatSample(resp_r, size = n_sample, method = "random",
+                  na.rm = TRUE, as.points = TRUE)
+
+extract_at <- function(rst, pts) {
+  terra::extract(rst, terra::project(pts, terra::crs(rst)))[, 2]
+}
+
+dat <- data.frame(resp = pts$resp)
+dat$Elevation     <- extract_at(elev_rst,      pts)
+dat$Slope         <- extract_at(slope_rst,     pts)
+dat$eastness      <- extract_at(eastness_rst,  pts)
+dat$northness     <- extract_at(northness_rst, pts)
+dat$TopWaterIndex <- extract_at(twi_rst,       pts)
+dat$Curvature     <- extract_at(curv_rst,      pts)
+
+ll <- terra::project(pts, "EPSG:4326")
+dat$X <- terra::crds(ll)[, 1]
+dat$Y <- terra::crds(ll)[, 2]
+
+n0  <- nrow(dat)
+dat <- dat |>
+  filter(Slope > slope_min) |>
+  filter(if_all(all_of(c("resp", predictors)), ~ !is.na(.x)))
+cat("Pixels used:", nrow(dat), "of", n0, "sampled\n")
+summary(dat)
+
+# ---- 4. collinearity check ------------------------------------------
+if (requireNamespace("usdm", quietly = TRUE)) {
+  vif_tab <- usdm::vif(as.data.frame(dat[, predictors]))
+  print(vif_tab)
+  if (any(vif_tab$VIF >= 4)) warning("Some predictors have VIF >= 4")
+}
+
+# ---- 5. fit the GAM --------------------------------------------------
+f <- reformulate(sprintf("s(%s, k = %d)", predictors, k_smooth), response = "resp")
+print(f)
+
+m_ndvi <- gam(f, data = dat, family = gaussian, method = "REML")
+summary(m_ndvi)                 # edf, p-values, deviance explained
+gam.check(m_ndvi)
+concurvity(m_ndvi, full = TRUE) # GAM equivalent of collinearity
+
+write.csv(as.data.frame(summary(m_ndvi)$s.table),
+          file.path(out_dir, "GAM_NDVImean_smooth_terms.csv"))
+
+# ---- 6. predicted NDVI along each predictor --------------------------
+# Other predictors held at their means; line = fit, band = 95% CI.
+make_curve <- function(v) {
+  nd <- as.data.frame(lapply(dat[predictors], mean))[rep(1, 100), ]
+  nd[[v]] <- seq(min(dat[[v]]), max(dat[[v]]), length.out = 100)
+  pr <- predict(m_ndvi, newdata = nd, type = "link", se.fit = TRUE)
+  data.frame(var = v, x = nd[[v]], fit = pr$fit,
+             lower = pr$fit - 1.96 * pr$se.fit,
+             upper = pr$fit + 1.96 * pr$se.fit)
+}
+curves <- bind_rows(lapply(predictors, make_curve))
+curves$var <- factor(curves$var, levels = predictors)
+
+# rug: where the data lie (500 random points per predictor)
+rug_df <- bind_rows(lapply(predictors, function(v)
+  data.frame(var = v, x = sample(dat[[v]], min(500, nrow(dat))))))
+rug_df$var <- factor(rug_df$var, levels = predictors)
+
+fig_gam <- ggplot(curves, aes(x, fit)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "grey70", alpha = 0.4) +
+  geom_line(colour = "darkgreen", linewidth = 1) +
+  geom_rug(data = rug_df, aes(x = x), inherit.aes = FALSE,
+           sides = "b", alpha = 0.15, length = unit(0.03, "npc")) +
+  facet_wrap(~ var, scales = "free_x", ncol = 3,
+             labeller = as_labeller(predictor_labels),
+             strip.position = "bottom") +
+  labs(x = NULL, y = paste0("Predicted ", resp_lab)) +
+  theme_classic(base_size = 16) +
+  theme(strip.placement = "outside",
+        strip.background = element_blank(),
+        strip.text = element_text(size = 14))
+
+print(fig_gam)
+ggsave(file.path(out_dir, "Fig_GAM_NDVImean_environmental_predictors.png"),
+       fig_gam, width = 12, height = 8, dpi = 300)
+
+
+
+
+
+
+
+
+
+
+
+# =====================================================================
+# Theil-Sen slope: MEAN NDVI (2000-2025) vs ELEVATION
+# Run AFTER Taiwan_NDVImean_only.R (needs: ndvimean_veg, min_years, out_dir)
+# =====================================================================
+library(terra)
+library(dplyr)
+library(ggplot2)
+
+f_elev    <- "/Users/catherinemercer/Downloads/elevation.tif"
+n_sample  <- 20000   # random pixels
+n_sub     <- 2000    # pixels per Theil-Sen subsample (pairwise slopes = n_sub^2)
+n_boot    <- 200     # subsamples used to get the median slope and its 95% range
+bin_width <- 100     # elevation band width (m) for the plot
+min_per_band <- 30   # min pixels for a band to be plotted
+set.seed(123)
+
+# ---- data -----------------------------------------------------------
+elev_rst <- rast(f_elev)
+mean_r   <- ifel(sum(!is.na(ndvimean_veg)) >= min_years,
+                 mean(ndvimean_veg, na.rm = TRUE), NA)
+names(mean_r) <- "mean_ndvi"
+
+pts <- spatSample(mean_r, size = n_sample, method = "random",
+                  na.rm = TRUE, as.points = TRUE)
+dat <- data.frame(mean_ndvi = pts$mean_ndvi)
+dat$elev <- terra::extract(elev_rst, terra::project(pts, terra::crs(elev_rst)))[, 2]
+dat <- dat[complete.cases(dat), ]
+cat("Pixels used:", nrow(dat), "\n")
+
+# ---- Theil-Sen estimator --------------------------------------------
+theil_sen <- function(x, y) {
+  dx <- outer(x, x, "-"); dy <- outer(y, y, "-")
+  keep <- upper.tri(dx) & dx != 0
+  median(dy[keep] / dx[keep])
+}
+
+b_boot <- replicate(n_boot, {
+  i <- sample(nrow(dat), n_sub)
+  theil_sen(dat$elev[i], dat$mean_ndvi[i])
+})
+b  <- median(b_boot)                                    # NDVI change per metre
+kt <- suppressWarnings(cor.test(dat$elev, dat$mean_ndvi, method = "kendall", exact = FALSE))
+
+res <- data.frame(n = nrow(dat),
+                  slope_per_m      = b,
+                  slope_per_100m   = b * 100,
+                  ci_low_per_100m  = quantile(b_boot, 0.025) * 100,
+                  ci_high_per_100m = quantile(b_boot, 0.975) * 100,
+                  kendall_tau = unname(kt$estimate), kendall_p = kt$p.value,
+                  intercept   = median(dat$mean_ndvi - b * dat$elev))
+print(res)
+write.csv(res, file.path(out_dir, "NDVImean_elevation_TheilSen.csv"), row.names = FALSE)
+
+# ---- elevation-band summary + plot ----------------------------------
+dat$band <- floor(dat$elev / bin_width) * bin_width + bin_width / 2
+bd <- dat |>
+  group_by(band) |>
+  summarise(n = n(), m = mean(mean_ndvi), s = sd(mean_ndvi), .groups = "drop") |>
+  filter(n >= min_per_band)
+
+sen_line <- data.frame(band = range(bd$band))
+sen_line$y <- res$intercept + res$slope_per_m * sen_line$band
+
+lab <- sprintf("Sen's slope = %.3f per 100 m\n(95%% range %.3f to %.3f)",
+               res$slope_per_100m, res$ci_low_per_100m, res$ci_high_per_100m)
+
+fig_elev <- ggplot(bd, aes(band, m)) +
+  geom_ribbon(aes(ymin = m - s, ymax = m + s), fill = "#a8d5a2", alpha = 0.6) +
+  geom_line(colour = "darkgreen", linewidth = 1) +
+  geom_line(data = sen_line, aes(band, y), colour = "black",
+            linetype = "dashed", linewidth = 0.7, inherit.aes = FALSE) +
+  annotate("text", x = max(bd$band), y = max(bd$m + bd$s),
+           hjust = 1, vjust = 1, size = 5, label = lab) +
+  labs(x = "Elevation (m)", y = "Mean NDVI (2000-2025)",
+       title = "Mean NDVI vs elevation") +
+  theme_classic(base_size = 18)
+
+print(fig_elev)
+ggsave(file.path(out_dir, "Fig_NDVImean_vs_elevation.png"),
+       fig_elev, width = 7, height = 6, dpi = 300)
