@@ -1,0 +1,594 @@
+# =====================================================================
+# GAMs: environmental predictors of mean NDVI and per-pixel NDVI trend
+# Taiwan alpine vegetation | 2000-2025
+#
+# Run AFTER NDVI_Trends.R
+# Requires: ndvimean_veg, trend_mean, min_years, out_dir
+#
+# Outputs:
+#   - Printed model summaries, smooth-term tables and overall tables
+#   - CSV statistical tables
+#   - Separate A (mean NDVI) and B (Sen's slope) figures, PNG and PDF
+# =====================================================================
+
+library(terra)
+library(mgcv)
+library(dplyr)
+library(ggplot2)
+
+# ---- 1. Settings -----------------------------------------------------
+
+f_elev   <- "/Users/catherinemercer/Downloads/elevation.tif"
+f_slope  <- "/Users/catherinemercer/Downloads/slope.tif"
+f_aspect <- "/Users/catherinemercer/Downloads/aspect.tif"
+f_twi    <- "/Volumes/Mercer_PhD_2/PhD_Data/Chapter2/Resubmission/Dieback/TWI_renameNA_inR_181125.tif"
+f_curv   <- "/Volumes/Mercer_PhD_2/PhD_Data/Chapter1/Resubmission/Topographic/Curvature/MeanCurvature_twnclip_280925.tif"
+
+n_sample  <- 20000
+slope_min <- 3
+k_smooth  <- 8
+
+predictors <- c(
+  "X", "Elevation", "Curvature", "Slope",
+  "eastness", "northness", "TopWaterIndex"
+)
+
+predictor_labels <- c(
+  X             = "Longitude (°E)",
+  Elevation     = "Elevation (m)",
+  Curvature     =  "Mean curvature (m^-1)",
+  Slope         = "Slope (°)",
+  eastness      = "Eastness",
+  northness     = "Northness",
+  TopWaterIndex = "Topographic wetness index"
+)
+
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+# ---- 2. Read predictor rasters --------------------------------------
+
+predictor_rasters <- list(
+  Elevation     = rast(f_elev),
+  Slope         = rast(f_slope),
+  aspect        = rast(f_aspect),
+  TopWaterIndex = rast(f_twi),
+  Curvature     = rast(f_curv)
+)
+
+# Derive eastness and northness from aspect (degrees).
+predictor_rasters$aspect[predictor_rasters$aspect < 0] <- NA
+predictor_rasters$eastness  <- sin(predictor_rasters$aspect * pi / 180)
+predictor_rasters$northness <- cos(predictor_rasters$aspect * pi / 180)
+
+# ---- 3. Create the two response rasters ------------------------------
+
+# Mean NDVI: retain pixels with at least min_years valid annual values.
+n_ok <- sum(!is.na(ndvimean_veg))
+resp_mean <- terra::ifel(
+  n_ok >= min_years,
+  terra::mean(ndvimean_veg, na.rm = TRUE),
+  NA
+)
+names(resp_mean) <- "resp"
+
+# Per-pixel Sen's slope of annual NDVImean.
+resp_slope <- trend_mean$slope
+names(resp_slope) <- "resp"
+
+# ---- 4. Shared data-preparation function -----------------------------
+
+extract_at <- function(raster, points) {
+  points_projected <- terra::project(points, terra::crs(raster))
+  terra::extract(raster, points_projected)[, 2]
+}
+
+prepare_gam_data <- function(response_raster, model_label) {
+
+  # Reset seed immediately before each random pixel sample.
+  set.seed(123)
+  points <- terra::spatSample(
+    response_raster,
+    size = n_sample,
+    method = "random",
+    na.rm = TRUE,
+    as.points = TRUE
+  )
+
+  data <- data.frame(resp = points$resp)
+
+  for (v in setdiff(predictors, "X")) {
+    data[[v]] <- extract_at(predictor_rasters[[v]], points)
+  }
+
+  # Geographic longitude in WGS84.
+  points_wgs84 <- terra::project(points, "EPSG:4326")
+  data$X <- terra::crds(points_wgs84)[, 1]
+
+  n_sampled <- nrow(data)
+
+  # Apply the same slope and complete-case filters to both responses.
+  data <- data |>
+    filter(Slope > slope_min) |>
+    filter(if_all(all_of(c("resp", predictors)), ~ !is.na(.x)))
+
+  cat(
+    "\n", model_label, ": retained ", nrow(data), " of ",
+    n_sampled, " sampled pixels after filtering.\n",
+    sep = ""
+  )
+
+  if (nrow(data) == 0) {
+    stop("No pixels remain for ", model_label, " after filtering.")
+  }
+
+  data
+}
+
+dat_mean  <- prepare_gam_data(resp_mean,  "Mean NDVI GAM")
+dat_slope <- prepare_gam_data(resp_slope, "Sen's slope GAM")
+
+cat("\nMean NDVI summary:\n")
+print(summary(dat_mean))
+
+cat("\nSen's slope summary:\n")
+print(summary(dat_slope))
+
+cat("\nSen's slope pixels with positive values (greening): ",
+    sum(dat_slope$resp > 0), "\n", sep = "")
+cat("Sen's slope pixels with negative values (browning): ",
+    sum(dat_slope$resp < 0), "\n", sep = "")
+
+# ---- 5. Shared GAM-fitting and results functions --------------------
+
+gam_formula <- reformulate(
+  sprintf("s(%s, k = %d)", predictors, k_smooth),
+  response = "resp"
+)
+
+fit_gam <- function(data, model_label) {
+
+  cat("\n\n========================================\n")
+  cat("FITTING:", model_label, "\n")
+  cat("========================================\n")
+  print(gam_formula)
+
+  # The seed is set before fitting for reproducibility if fitting
+  # behaviour changes or stochastic components are added later.
+  set.seed(123)
+  model <- mgcv::gam(
+    gam_formula,
+    data = data,
+    family = gaussian(),
+    method = "REML"
+  )
+
+  model_summary <- summary(model)
+  print(model_summary)
+
+  cat("\nGAM diagnostics:\n")
+  mgcv::gam.check(model)
+
+  cat("\nGAM concurvity:\n")
+  print(mgcv::concurvity(model, full = TRUE))
+
+  # Optional VIF check, matching the original threshold of 4.
+  if (requireNamespace("usdm", quietly = TRUE)) {
+    vif_table <- usdm::vif(as.data.frame(data[, predictors]))
+    print(vif_table)
+
+    if (any(vif_table$VIF >= 4)) {
+      warning("At least one predictor has VIF >= 4 in ", model_label)
+    }
+  } else {
+    message("Package 'usdm' is not installed; VIF check skipped.")
+  }
+
+  # Extract smooth-term statistics.
+  smooth <- as.data.frame(model_summary$s.table)
+  smooth$Predictor <- sub(
+    "^s\\((.*)\\)$", "\\1", rownames(smooth)
+  )
+
+  smooth <- smooth |>
+    transmute(
+      Predictor = unname(predictor_labels[Predictor]),
+      edf = edf,
+      Ref_df = `Ref.df`,
+      F_statistic = F,
+      p_value = `p-value`,
+      Significance = case_when(
+        p_value < 0.001 ~ "***",
+        p_value < 0.01  ~ "**",
+        p_value < 0.05  ~ "*",
+        TRUE            ~ "ns"
+      )
+    )
+
+  smooth_display <- smooth |>
+    mutate(
+      edf = round(edf, 2),
+      Ref_df = round(Ref_df, 2),
+      F_statistic = round(F_statistic, 2),
+      p_value = ifelse(p_value < 0.001, "<0.001",
+                       sprintf("%.3f", p_value))
+    )
+
+  overall <- data.frame(
+    Sample_size = nrow(data),
+    Adjusted_R2 = round(model_summary$r.sq, 3),
+    Deviance_explained_percent = round(model_summary$dev.expl * 100, 2),
+    AIC = round(AIC(model), 2),
+    REML_score = round(model$gcv.ubre, 2)
+  )
+
+  cat("\nSmooth-term statistical table:\n")
+  print(smooth_display, row.names = FALSE)
+
+  cat("\nOverall model statistical table:\n")
+  print(overall, row.names = FALSE)
+
+  list(
+    model = model,
+    summary = model_summary,
+    smooth = smooth,
+    smooth_display = smooth_display,
+    overall = overall
+  )
+}
+
+# Fit the two models using the same formula and settings.
+mean_fit  <- fit_gam(dat_mean,  "Mean NDVI")
+slope_fit <- fit_gam(dat_slope, "Per-pixel Sen's slope")
+
+m_ndvi  <- mean_fit$model
+m_trend <- slope_fit$model
+
+gam_sum       <- mean_fit$summary
+gam_sum_slope <- slope_fit$summary
+
+gam_results       <- mean_fit$smooth
+gam_results_slope <- slope_fit$smooth
+
+model_results       <- mean_fit$overall
+model_results_slope <- slope_fit$overall
+
+# ---- 6. Export statistical tables ----------------------------------
+
+write.csv(
+  gam_results,
+  file.path(out_dir, "GAM_NDVImean_results_table.csv"),
+  row.names = FALSE
+)
+write.csv(
+  model_results,
+  file.path(out_dir, "GAM_NDVImean_model_summary.csv"),
+  row.names = FALSE
+)
+write.csv(
+  gam_results_slope,
+  file.path(out_dir, "GAM_NDVItrend_results_table.csv"),
+  row.names = FALSE
+)
+write.csv(
+  model_results_slope,
+  file.path(out_dir, "GAM_NDVItrend_model_summary.csv"),
+  row.names = FALSE
+)
+
+# ---- 7. Generate partial-effect prediction curves ------------------
+
+make_curves <- function(model, data) {
+
+  bind_rows(lapply(predictors, function(v) {
+
+    # Hold all other predictors at their sample means.
+    newdata <- as.data.frame(
+      lapply(data[predictors], mean, na.rm = TRUE)
+    )[rep(1, 100), ]
+
+    # Vary the predictor of interest across its observed range.
+    newdata[[v]] <- seq(
+      min(data[[v]], na.rm = TRUE),
+      max(data[[v]], na.rm = TRUE),
+      length.out = 100
+    )
+
+    prediction <- predict(
+      model,
+      newdata = newdata,
+      type = "link",
+      se.fit = TRUE
+    )
+
+    data.frame(
+      var = v,
+      x = newdata[[v]],
+      fit = as.numeric(prediction$fit),
+      lower = as.numeric(prediction$fit - 1.96 * prediction$se.fit),
+      upper = as.numeric(prediction$fit + 1.96 * prediction$se.fit)
+    )
+  })) |>
+    mutate(var = factor(var, levels = predictors))
+}
+
+curves_mean  <- make_curves(m_ndvi, dat_mean)
+curves_slope <- make_curves(m_trend, dat_slope)
+
+# ---- 8. Rug data ----------------------------------------------------
+
+make_rug_data <- function(data) {
+  bind_rows(lapply(predictors, function(v) {
+    data.frame(
+      var = v,
+      x = sample(data[[v]], min(500, nrow(data)))
+    )
+  })) |>
+    mutate(var = factor(var, levels = predictors))
+}
+
+set.seed(123)
+rug_mean <- make_rug_data(dat_mean)
+
+set.seed(123)
+rug_slope <- make_rug_data(dat_slope)
+
+# ---- 9. Shared plotting theme ---------------------------------------
+
+gam_theme <- theme_classic(base_size = 18) +
+  theme(
+    text = element_text(size = 18),
+    axis.title.x = element_blank(),
+    axis.title.y = element_text(size = 16),
+    axis.text = element_text(size = 14, colour = "black"),
+    strip.placement = "outside",
+    strip.background = element_blank(),
+    strip.text = element_text(size = 16, face = "bold"),
+    panel.spacing = grid::unit(1.5, "lines"),
+    plot.margin = margin(12, 12, 12, 12),
+    plot.title = element_text(size = 20, face = "bold", hjust = 0)
+  )
+
+
+# ---- 10. Shared plotting theme -------------------------------------
+
+gam_theme <- theme_classic(base_size = 18) +
+  theme(
+    text = element_text(size = 18),
+    axis.title.x = element_text(size = 15),
+    axis.title.y = element_text(size = 14),
+    axis.text = element_text(
+      size = 12,
+      colour = "black"
+    ),
+    plot.margin = margin(8, 8, 8, 8)
+  )
+
+
+# ---- 11. Function to create seven individual panels ---------------
+
+make_gam_panels <- function(
+    curves,
+    rug_data,
+    line_colour,
+    y_label,
+    dashed_zero = FALSE
+) {
+  
+  # Use one common y-axis range across all seven panels.
+  common_y <- range(
+    c(curves$lower, curves$upper),
+    na.rm = TRUE
+  )
+  
+  # Add a small amount of space around the common range.
+  y_padding <- diff(common_y) * 0.05
+  
+  if (!is.finite(y_padding) || y_padding == 0) {
+    y_padding <- 0.01
+  }
+  
+  common_y <- common_y + c(-y_padding, y_padding)
+  
+  panel_plots <- lapply(seq_along(predictors), function(i) {
+    
+    v <- predictors[i]
+    
+    panel_curves <- curves |>
+      filter(as.character(var) == v)
+    
+    panel_rug <- rug_data |>
+      filter(as.character(var) == v)
+    
+    p <- ggplot(
+      panel_curves,
+      aes(x = x, y = fit)
+    ) +
+      geom_ribbon(
+        aes(ymin = lower, ymax = upper),
+        fill = line_colour,
+        alpha = 0.14
+      ) +
+      geom_line(
+        colour = line_colour,
+        linewidth = 1.1
+      )
+    
+    if (dashed_zero) {
+      p <- p +
+        geom_hline(
+          yintercept = 0,
+          colour = "grey45",
+          linetype = "dashed",
+          linewidth = 0.65
+        )
+    }
+    
+    p <- p +
+      geom_rug(
+        data = panel_rug,
+        aes(x = x),
+        inherit.aes = FALSE,
+        sides = "b",
+        colour = line_colour,
+        alpha = 0.30,
+        linewidth = 0.35,
+        length = grid::unit(0.035, "npc")
+      ) +
+      scale_y_continuous(
+        limits = common_y,
+        expand = expansion(mult = 0)
+      ) +
+      labs(
+        x = predictor_labels[[v]],
+        y = y_label
+      ) +
+      gam_theme
+    
+    # Only the first-column panels retain a y-axis title.
+    if (i %in% c(2, 3, 5, 6, 7)) {
+      p <- p +
+        theme(
+          axis.title.y = element_blank()
+        )
+    }
+    
+    p
+  })
+  
+  # Six panels in two rows; seventh panel centred underneath.
+  layout_design <- "
+  ABC
+  DEF
+  .G.
+  "
+  
+  # Arrange six panels in two rows, with the seventh centred.
+  top_row <- panel_plots[[1]] +
+    panel_plots[[2]] +
+    panel_plots[[3]]
+  
+  middle_row <- panel_plots[[4]] +
+    panel_plots[[5]] +
+    panel_plots[[6]]
+  
+  bottom_row <- patchwork::plot_spacer() +
+    panel_plots[[7]] +
+    patchwork::plot_spacer()
+  
+  top_row /
+    middle_row /
+    bottom_row
+}
+
+  
+# ---- 12. Figure A: Mean NDVI ---------------------------------------
+
+fig_A_ndvi <- make_gam_panels(
+  curves = curves_mean,
+  rug_data = rug_mean,
+  line_colour = "darkgreen",
+  y_label = "Predicted mean NDVI",
+  dashed_zero = FALSE
+)
+
+
+# ---- 13. Figure B: Per-pixel Sen's slope ----------------------------
+
+fig_B_slope <- make_gam_panels(
+  curves = curves_slope,
+  rug_data = rug_slope,
+  line_colour = "blue",
+  y_label = "Predicted Sen's slope",
+  dashed_zero = TRUE
+)
+
+
+# Display figures.
+print(fig_A_ndvi)
+print(fig_B_slope)
+
+
+# ---- 14. Export figures --------------------------------------------
+
+figure_width  <- 16
+figure_height <- 14
+
+ggsave(
+  file.path(
+    out_dir,
+    "Fig_GAM_NDVImean_environmental_predictors.png"
+  ),
+  fig_A_ndvi,
+  width = figure_width,
+  height = figure_height,
+  units = "in",
+  dpi = 600,
+  bg = "white"
+)
+
+ggsave(
+  file.path(
+    out_dir,
+    "Fig_GAM_NDVImean_environmental_predictors.pdf"
+  ),
+  fig_A_ndvi,
+  width = figure_width,
+  height = figure_height,
+  units = "in",
+  bg = "white"
+)
+
+ggsave(
+  file.path(
+    out_dir,
+    "Fig_GAM_NDVItrend_environmental_predictors.png"
+  ),
+  fig_B_slope,
+  width = figure_width,
+  height = figure_height,
+  units = "in",
+  dpi = 600,
+  bg = "white"
+)
+
+ggsave(
+  file.path(
+    out_dir,
+    "Fig_GAM_NDVItrend_environmental_predictors.pdf"
+  ),
+  fig_B_slope,
+  width = figure_width,
+  height = figure_height,
+  units = "in",
+  bg = "white"
+)
+
+
+
+# ---- 13. Final printed summary --------------------------------------
+
+cat("\n\n========================================\n")
+cat("GAM ANALYSIS COMPLETE\n")
+cat("========================================\n")
+
+cat("\nMEAN NDVI GAM\n")
+cat("Pixels:", nrow(dat_mean), "\n")
+cat("Adjusted R-squared:", round(gam_sum$r.sq, 3), "\n")
+cat("Deviance explained:", round(gam_sum$dev.expl * 100, 2), "%\n")
+cat("Fitted prediction range:",
+    paste(round(range(curves_mean$fit), 4), collapse = " to "), "\n")
+print(mean_fit$smooth_display, row.names = FALSE)
+print(model_results, row.names = FALSE)
+
+cat("\nPER-PIXEL SEN'S SLOPE GAM\n")
+cat("Pixels:", nrow(dat_slope), "\n")
+cat("Adjusted R-squared:", round(gam_sum_slope$r.sq, 3), "\n")
+cat("Deviance explained:", round(gam_sum_slope$dev.expl * 100, 2), "%\n")
+cat("Fitted prediction range:",
+    paste(round(range(curves_slope$fit), 6), collapse = " to "), "\n")
+print(slope_fit$smooth_display, row.names = FALSE)
+print(model_results_slope, row.names = FALSE)
+
+cat("\nAll outputs saved to:\n", out_dir, "\n")
+
+
